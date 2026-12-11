@@ -31,19 +31,15 @@ DeepSeek Harness（DSH）的上下文压缩会丢细节、会话日志只增不�
 
 ## 安装
 
-```jsonc
-// profile package.json
-{
-  "dependencies": { "dsh-memory-keeper": "^0.1.0" },
-  "dsh": {
-    "profile": {
-      "bundles": [ /* ... */, "dsh-memory-keeper" ]
-    }
-  }
-}
+> ⚠️ **npm 上的 `dsh-memory-keeper` 是其他作者的同名包**，不要 `npm i dsh-memory-keeper`。
+
+从本仓库安装（GitHub tarball）：
+
+```bash
+pnpm add https://github.com/fengxiforcy/dsh-memory-keeper/archive/refs/tags/v0.0.1.tar.gz
 ```
 
-装好后在 profile 目录执行安装（如 `npm install`），插件会在 DSH 启动时加载。
+然后在 profile `package.json` 的 `dsh.profile.bundles` 中加入 `"dsh-memory-keeper"`，重启 DSH 加载。
 
 ## 配置
 
