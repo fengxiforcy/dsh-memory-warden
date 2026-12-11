@@ -1,5 +1,5 @@
 /**
- * dsh-memory-keeper v3.2 —— 逻辑层（可热加载，CommonJS 以便同步重载）
+ * dsh-memory-warden v1.0.0 —— 逻辑层（可热加载，CommonJS 以便同步重载）
  *
  * 这个文件里只放「会变的生意逻辑」：阈值判定、记忆提取、压缩动作、提示词。
  * index.js 只是壳：它按 mtime 清 require 缓存后重新 require 本文件，改了这里不用重启 DSH，
@@ -68,13 +68,21 @@ const PROMPT = [
   '每行三段，用竖线分隔：',
   'key | layer | 内容',
   '',
+  '【分层规范（必须遵守）】',
+  '- core：身份、人设（说话风格）、与老板/部门的关系、不可越的红线。禁止放事件句（"XX说/称/做了"）；禁止放操作细则；',
+  '- topic：某个人物（people）、老板个人（boss）、某项目细节。人物档案只写"人"；老板档案只写老板个人特点、喜好、经历；',
+  '- knowledge：教训、规则、经验。教训必须是"做错了什么/以后怎么做"（要有行动词：别/要/应当/以后/不），纯观察句（"XX说/称/认为"）不许进教训，归 event；',
+  '- event：带时间的事实、事件、群聊观点（"XX 说了什么"）。',
+  '',
   '规则：',
-  '1. key 用英文点分，以 boss. / event. / rule. / self. / lesson. 开头，同一件事永远用同一 key；',
-  '2. layer 只能是 core / topic / event：core 给身份、红线、边界、老板偏好；topic 给某个人或项目的细节；event 给带时间的事实与决定；',
+  '1. key 用英文点分，以 boss. / people. / event. / rule. / self. / lesson. / insight. 开头，同一件事永远用同一 key；',
+  '2. layer 只能是 core / topic / knowledge / event；',
   '3. 内容不超过 60 个汉字，只写对话里明确出现过的事实，禁止推断；',
   '4. 最多 5 行；',
   '5. 立刻输出正文，不要前言、解释、标题、编号，不要在心里排练；',
-  '6. 没有值得记的输出两个字：无',
+  '6. 绝对不记：系统信息（GUI 地址、文件路径、权限标记如「受限用户」、环境配置）、助手自我描述（「有记忆本」这类）、图片或媒体占位、纯闲聊；',
+  '7. 已有记忆里记过的同一件事不要重复写，除非内容变了需要更新（用同一 key 覆盖）；',
+  '8. 没有值得记的输出两个字：无',
 ].join('\n')
 
 // ---------- 基础文件工具 ----------
@@ -86,6 +94,22 @@ function writeJson(f, o) { try { ensureDir(f); fs.writeFileSync(f, JSON.stringif
 function num(...v) { return v.find((x) => typeof x === 'number' && Number.isFinite(x)) ?? null }
 function pickUsed(m) { return !m || typeof m !== 'object' ? null : num(m.tokens, m.used, m.usedTokens, m.totalTokens, m.total, m.inputTokens) }
 
+// ── [本地补丁 2026-11-20 · 48] 列出已有记忆 key，给提取模型看，防重复摘写
+function listExistingKeys(memDir) {
+  const out = []
+  try {
+    const files = []
+    const core = path.join(memDir, 'core.md')
+    if (fs.existsSync(core)) files.push(core)
+    const tdir = path.join(memDir, 'topics')
+    if (fs.existsSync(tdir)) for (const f of fs.readdirSync(tdir)) if (f.endsWith('.md')) files.push(path.join(tdir, f))
+    for (const f of files) {
+      const t = fs.readFileSync(f, 'utf8')
+      for (const m of t.matchAll(/key:\s*([A-Za-z0-9_.-]+)/g)) out.push(m[1])
+    }
+  } catch { /* ignore */ }
+  return [...new Set(out)]
+}
 function textOf(ev) {
   const out = []
   let n = 0
@@ -192,6 +216,11 @@ function writePending(memDir, item, today) {
   const p = path.join(memDir, 'topics', 'pending.md')
   ensureDir(path.dirname(p))
   if (!fs.existsSync(p)) fs.writeFileSync(p, '# 候选正殿（待老板点头）\r\n\r\n> 自动整理写这里，点头才进 core.md。\r\n\r\n', 'utf8')
+  // ── 2026-11-20 修复（服务部反馈：候选区重复堆积为整理副产物）：同 key 已在 pending 里就跳过，不重复 append
+  try {
+    const lines = fs.readFileSync(p, 'utf8').split(/\r?\n/)
+    if (lines.some((l) => l.trim().endsWith('key: ' + item.key))) return
+  } catch { /* ignore */ }
   appendLine(p, '- [' + today + '] ' + item.text + ' | key: ' + item.key + '\r\n')
 }
 
@@ -363,14 +392,28 @@ function preserve(env, agent, sid, ratio) {
   const file = path.join(memDir, 'archive', name)
   for (const line of inc.lines) appendLine(file, JSON.stringify({ sessionId: sid, ratio, text: line }) + '\n')
   env.lastSeqSeen.set(sid, inc.lastSeq)
-  const card = path.join(memDir, 'topics', '待复核.md')
-  if (!fs.existsSync(card)) {
-    fs.writeFileSync(card, '# 待复核（压缩前后的对话原文，等 agent 补写记忆）\r\n\r\n> 插件在压缩前把原文 dump 到 archive/，这里只留指针。补写完删掉对应行。\r\n\r\n', 'utf8')
-  }
-  appendLine(card, '- [' + env.stamp() + '] ' + inc.lines.length + ' 条原文已存档：记忆\\archive\\' + name + '（压力 ' + ratio + '）—— 请补写记忆，写完删本行。\r\n')
+  // 2026-12-03 改：压缩前不再写待复核卡——随后的 groom 会把增量扫掉，常规压缩不产生欠账；
+  // 只有整理真失败（groomFailed）时才由 writeReviewCard() 登记，待复核行 = 真欠账。
   // 压缩前顺手备份会话日志文件本身（损坏时回滚用）
   try { backupSessionFile(env, sid, memDir) } catch { /* 备份失败不影响压缩 */ }
   return { file, lines: inc.lines.length }
+}
+
+/** 整理真失败（含连续失败 3 次强制压缩）时的待复核登记。
+ *  2026-12-03 起：常规压缩不写卡——groom 成功即覆盖内容，存档只作备份；只有这里才写 = 真欠账。 */
+function writeReviewCard(env, sid, ratio, saved) {
+  if (!saved || !saved.file) return
+  const ws = workspacePathOf(sid, env.cfg.workspaceStore)
+  if (!ws) return
+  const memDir = path.join(ws, '记忆')
+  if (!fs.existsSync(memDir)) return
+  const card = path.join(memDir, 'topics', '待复核.md')
+  if (!fs.existsSync(card)) {
+    const head = ['# 待复核（压缩前后的对话原文，等 agent 补写记忆）', '', '> 插件在压缩前把原文 dump 到 archive/，这里只留指针。补写完删掉对应行。', ''].join('\r\n')
+    fs.writeFileSync(card, head, 'utf8')
+  }
+  const name = path.basename(saved.file)
+  appendLine(card, '- [' + env.stamp() + '] ' + saved.lines + ' 条原文已存档（整理未完成，请补写）：记忆\\archive\\' + name + '（压力 ' + ratio + '）\r\n')
 }
 
 /**
@@ -389,7 +432,17 @@ function buildCompactDigest(session, shadowed, maxItems) {
     const txt = textOf(ev)
     if (!txt || txt.startsWith('【记忆守夜人】')) continue
     if (txt.includes('<system-reminder>') || txt.startsWith('Time sampled')) continue
-    const one = txt.replace(/\s+/g, ' ').trim()
+    let one = txt.replace(/\s+/g, ' ').trim()
+    // ── [本地补丁 2026-11-20 · 47] 剥掉媒体占位标签：图片消息的 <path>/<type>/<content>
+    //    会占满摘要名额（2026-11-20 07:53 实证：8 条摘要 7 条全是图片路径，实质内容全丢）。
+    one = one
+      .replace(/<path>[^<]*<\/path>/g, ' ')
+      .replace(/<type>[^<]*<\/type>/g, ' ')
+      .replace(/<content>[\s\S]*?<\/content>/g, ' ')
+      .replace(/<[^>\n]{1,200}>/g, ' ')
+      .replace(/\s+/g, ' ').trim()
+    // 媒体占位残留（image/jpeg、image/png image, 1024x768）不算正文
+    if (/^image\//i.test(one) || /image,\s*\d+x\d+/i.test(one)) continue
     if (!one) continue
     if (ev.type === 'user/message') {
       const line = one.slice(0, 100)
@@ -399,6 +452,9 @@ function buildCompactDigest(session, shadowed, maxItems) {
     }
   }
   const parts = []
+  // ── 2026-11-20 老板要求（服务部余白「记得住且忘得了」对齐）：压缩摘要必须自证「临时上下文，非记忆」，
+  //    防止 agent 把压缩摘要里的旧内容/旧设定当成现在的自己或事实依据。
+  parts.push('【临时上下文·不是记忆】下面是压缩前的对话要点，仅用于保持上下文连贯；身份、关系、承诺一律以记忆库（core/topics）为准，不要把这里的旧内容当成现在的自己或既定事实。')
   const picks = userBits.slice(-limit)
   if (picks.length) {
     parts.push('· 此前老板说过（按时间顺序，节选）：')
@@ -535,7 +591,10 @@ async function extractAndWrite(env, agent, sid, ratio) {
   const timer = setTimeout(() => ac.abort(), cfg.llmTimeoutMs)
   let raw = ''
   try {
-    const messages = [{ role: 'user', content: [{ type: 'text', text: PROMPT + '\n\n=== 对话记录 ===\n' + inc.lines.join('\n') }] }]
+    // ── [本地补丁 2026-11-20 · 48] 把已有 key 给模型，它才能避开重复
+    const existingKeys = listExistingKeys(memDir)
+    const keyHint = existingKeys.length ? '\n\n=== 已有记忆的 key（这些都记过了，不要重复；除非内容变了才用同 key 更新）===\n' + existingKeys.join(', ') : ''
+    const messages = [{ role: 'user', content: [{ type: 'text', text: PROMPT + keyHint + '\n\n=== 对话记录 ===\n' + inc.lines.join('\n') }] }]
     for await (const chunk of llm.stream({
       provider: target.provider, model: target.model, messages,
       maxTokens: cfg.maxTokens, sessionId: session.id, purpose: 'compaction', signal: ac.signal,
@@ -558,14 +617,49 @@ async function extractAndWrite(env, agent, sid, ratio) {
   let coreTouched = false
   const pendingAdded = []
 
-  for (const it of parsed.items) {
+  // ── [本地补丁 2026-11-20 · 48] 写入前过滤系统信息（2026-11-20 07-08 实证：整理写过「受限用户仅问答」「工作目录」「GUI 地址」）
+  const SYSTEM_JUNK = /受限用户|仅问答模式|工作目录|DSH 文件策略|GUI 地址|127\.0\.0\.1|ds-home|workspace-write|有记忆本/
+  // ── 2026-11-23 写入前校验（老板要求统一整理标准）：观察句不进教训、core 不放事件句
+  const normalizeItem = (it) => {
+    try {
+      const txt = String(it.text || '')
+      const key = String(it.key || '')
+      let layer = it.layer
+      const OBS = /(说|称|认为|表示|吐槽|提到|问|提醒|发现|看出|观察)/
+      const ACT = /(别|要|应当|以后|不|须|禁|记住|记得)/
+      if (layer === 'knowledge' || key.startsWith('lesson.') || key.startsWith('insight.')) {
+        if (OBS.test(txt) && !ACT.test(txt)) layer = 'event'
+      }
+      if (layer === 'core') {
+        const EVT = /(说了|称|认为|骂|夸|问|吐槽)/
+        if (EVT.test(txt) && !/^(我是|我叫|老板是|红线|习惯)/.test(txt)) layer = 'event'
+      }
+      return { ...it, layer }
+    } catch { return it }
+  }
+  const writeKnowledge = (item, day) => {
+    const kn = path.join(memDir, 'knowledge')
+    ensureDir(kn)
+    const f = String(item.key || '').startsWith('rule.') ? path.join(kn, '群规.md') : path.join(kn, '教训.md')
+    let lines = []
+    try { lines = fs.readFileSync(f, 'utf8').split(/\r?\n/) } catch { lines = ['# 主题：' + (f.includes('群规') ? '群规' : '教训'), ''] }
+    const idx = lines.findIndex((l) => l.includes('key: ' + item.key))
+    const line = '- ' + item.text + ' | key: ' + item.key + ' | auto: ' + day
+    if (idx >= 0) lines[idx] = line
+    else lines.push(line)
+    fs.writeFileSync(f, lines.join('\r\n'), 'utf8')
+  }
+  for (const it0 of parsed.items) {
+    const it = normalizeItem(it0)
     try {
       if (cfg.dryRun) { done.push({ ...it, applied: false }); continue }
+      if (SYSTEM_JUNK.test(String(it.text || ''))) { done.push({ ...it, applied: false, skip: 'system-info' }); continue }
       if (it.layer === 'core') {
         if (updateCoreLine(memDir, it)) coreTouched = true
         else { writePending(memDir, it, today); pendingAdded.push(it) }
       }
       else if (it.layer === 'topic') writeTopic(memDir, it, today)
+      else if (it.layer === 'knowledge') writeKnowledge(it, today)
       else writeEvent(memDir, it, today)
       done.push({ ...it, applied: true })
     } catch (err) { done.push({ ...it, applied: false, error: String((err && err.message) || err) }) }
@@ -581,15 +675,16 @@ async function extractAndWrite(env, agent, sid, ratio) {
     state.sessions[sid] = { ...(state.sessions[sid] || {}), lastSeq: inc.lastSeq, lastGroomAt: env.stamp() }
     saveState(cfg, state)
   }
-  // 老板要看得见：每次整理留一行，写明整理了哪几条、进了哪一层
-  try {
-    const ledger = path.join(memDir, 'topics', '整理记录.md')
-    if (!fs.existsSync(ledger)) {
-      fs.writeFileSync(ledger, '# 整理记录（插件自动整理）\r\n\r\n> 每次到 55% 触发一次：时间 | 压力 | 写入条数 | 写了哪几条 | 原文存档\r\n\r\n', 'utf8')
-    }
-    const keyList = done.map((d) => d.layer + ':' + d.key + (d.applied ? '' : '(未写入)')).join('、')
-    appendLine(ledger, '- ' + env.stamp() + ' | 压力 ' + ratio + ' | ' + appliedCount + '/' + done.length + ' 条 | ' + keyList + '\r\n')
-  } catch { /* 记录失败不影响整理 */ }
+  // 老板要看得见：每次整理留一行，写明整理了哪几条、进了哪一层。
+// 2026-11-30 改进：不再写进 topics（记忆库），改写 记忆/日志/整理记录.jsonl，只保留最近 200 条。
+try {
+  const ledger = path.join(memDir, '日志', '整理记录.jsonl')
+  fs.mkdirSync(path.dirname(ledger), { recursive: true })
+  const keyList = done.map((d) => d.layer + ':' + d.key + (d.applied ? '' : '(未写入)')).join('、')
+  appendLine(ledger, JSON.stringify({ ts: env.stamp(), ratio, applied: appliedCount, total: done.length, keys: keyList }) + '\r\n')
+  const all = fs.readFileSync(ledger, 'utf8').split(/\r?\n/).filter(Boolean)
+  if (all.length > 200) fs.writeFileSync(ledger, all.slice(-200).join('\r\n') + '\r\n', 'utf8')
+} catch { /* 记录失败不影响整理 */ }
 
   env.glog({
     ts: env.stamp(), event: 'groom', sessionId: sid, ratio, wsPath: ws,
@@ -647,7 +742,9 @@ function onPreStep(env, payload) {
     }
     if (ratio != null && ratio >= effThreshold) {
       const state = loadState(cfg)
-      const lastAt = Date.parse((state.sessions && state.sessions[sid] && state.sessions[sid].lastGroomAt) || '') || 0
+      // 2026-11-20 修复：压缩冷却必须用 lastCompactAt（上次压缩），不能用 lastGroomAt——
+      // 每 5 步的定期整理会不断刷新 lastGroomAt，导致对话密时压缩永远等不到。
+      const lastAt = Date.parse((state.sessions && state.sessions[sid] && state.sessions[sid].lastCompactAt) || '') || 0
       const backoffUntil = env.backoff.get(sid) || 0
       if (Date.now() >= backoffUntil && Date.now() - lastAt >= cfg.minIntervalMs && !env.pending.has(sid)) {
         env.pending.set(sid, { ratio, at: Date.now() })
@@ -655,30 +752,60 @@ function onPreStep(env, payload) {
       }
     }
     // ---- B 方案（2026-11-19 老板定）：关键事件即时捕获（纯规则，不调模型）----
-    try {
-      if (env.cfg.instantCapture !== false) {
-        const seen = env.instantSeen || (env.instantSeen = new Map())
-        const inc = collectSince(session, seen.get(sid) ?? null, 3000)
-        if (inc.lines.length) {
-          seen.set(sid, inc.lastSeq)
-          const KW = ['发布', '上报', '决定', '承诺', '记住', '以后都', '配置变更', '部署', '批准', '同意', '定稿', '删除', '重置']
-          const hits = inc.lines.filter((l) => KW.some((k) => String(l).includes(k)))
-          if (hits.length) {
-            const ws = workspacePathOf(sid, env.cfg.workspaceStore)
-            const memDir = ws ? path.join(ws, '记忆') : null
-            if (memDir && fs.existsSync(memDir)) {
-              const today = env.stamp().slice(0, 10)
-              for (const l of hits.slice(0, 3)) {
-                const it = { key: 'event.instant.' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6), layer: 'event', text: String(l).replace(/\s+/g, ' ').slice(0, 240) }
-                try { writeEvent(memDir, it, today) } catch { /* ignore */ }
+// 2026-11-30 质量改进（老板要求：保功能、去虚胖）：关键词收窄 + 同文本去重 + 每会话每天上限。
+try {
+  if (env.cfg.instantCapture !== false) {
+    const seen = env.instantSeen || (env.instantSeen = new Map())
+    const inc = collectSince(session, seen.get(sid) ?? null, 3000)
+    if (inc.lines.length) {
+      seen.set(sid, inc.lastSeq)
+      const KW = ['决定', '承诺', '配置变更', '部署', '批准', '定稿', '删除', '重置', '以后都', '记住']
+      const hits = inc.lines.filter((l) => KW.some((k) => String(l).includes(k)))
+      if (hits.length) {
+        const ws = workspacePathOf(sid, env.cfg.workspaceStore)
+        const memDir = ws ? path.join(ws, '记忆') : null
+        if (memDir && fs.existsSync(memDir)) {
+          const today = env.stamp().slice(0, 10)
+          // 每日每会话上限（默认 8）：counts 挂在 env 上，热重载不丢。
+          const counts = env.instantDayCount || (env.instantDayCount = new Map())
+          const dayKey = sid + '@' + today
+          const used = counts.get(dayKey) || 0
+          const room = Math.max(0, Number(env.cfg.instantDailyCap ?? 8) - used)
+          if (room > 0) {
+            // 当天已有事件文本（截 120 字比对）去重：同一句话不再写第二遍。
+            const existing = new Set()
+            try {
+              const edir = path.join(memDir, 'events')
+              if (fs.existsSync(edir)) {
+                for (const f of fs.readdirSync(edir).filter((x) => x.endsWith('.jsonl'))) {
+                  for (const line of fs.readFileSync(path.join(edir, f), 'utf8').split(/\r?\n/)) {
+                    if (!line.trim()) continue
+                    try { const o = JSON.parse(line); if (o && o.text) existing.add(String(o.text).replace(/\s+/g, ' ').slice(0, 120)) } catch { /* skip */ }
+                  }
+                }
               }
-              env.log({ ts: env.stamp(), event: 'instant-capture', sessionId: sid, hits: hits.length })
+            } catch { /* ignore */ }
+            let wrote = 0
+            for (const l of hits) {
+              if (wrote >= room) break
+              const text = String(l).replace(/\s+/g, ' ').slice(0, 240)
+              if (!text.trim()) continue
+              const sig = text.slice(0, 120)
+              if (existing.has(sig)) continue
+              const it = { key: 'event.instant.' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6), layer: 'event', text }
+              try { writeEvent(memDir, it, today); wrote++; existing.add(sig) } catch { /* ignore */ }
+            }
+            if (wrote) {
+              counts.set(dayKey, used + wrote)
+              env.log({ ts: env.stamp(), event: 'instant-capture', sessionId: sid, hits: wrote, cap: env.cfg.instantDailyCap ?? 8 })
             }
           }
         }
       }
-    } catch { /* 即时捕获失败不影响主流程 */ }
-    // ---- B 方案：每 5 轮登记一次「只整理不压缩」----
+    }
+  }
+} catch { /* 即时捕获失败不影响主流程 */ }
+// ---- B 方案：每 5 轮登记一次「只整理不压缩」----
     try {
       const per = Number(env.cfg.groomEverySteps) || 5
       const cnt = env.stepCount || (env.stepCount = new Map())
@@ -774,7 +901,6 @@ function notifyDone(env, agent, sid, ratioBefore, groomed, result, pendingAdded)
       else lines.push('· 记忆：这次没有新条目')
       const d = result.diag || {}
       if (d.shadowed) lines.push('· 压掉 ' + d.shadowed + ' 条历史消息')
-      lines.push('· 上下文 ' + pct(ratioBefore) + ' → ' + pct(after))
       // 候选正殿不能是黑洞：老板 2026-11-17 问「她攒着我怎么知道什么时候点头」
       if (pendingAdded && pendingAdded.length) {
         const total = pendingCount(env, sid)
@@ -789,12 +915,12 @@ function notifyDone(env, agent, sid, ratioBefore, groomed, result, pendingAdded)
       if (awaitReview > 0) {
         lines.push('· 📝 待复核 ' + awaitReview + ' 条：压缩存档等着补写记忆（不影响对话，下次整理时我会补）')
       }
-      // 会话日志体量：每次压缩完成都报账本大小；>50MB 预警（2026-11-18 外部 bug 报告：日志只增不减，过大后请求体可能被静默截断，~91MB 必坏）
+      // 会话日志体量：每次压缩完成都报账本大小；>20MB 预警（2026-11-26 老板定：25MB 太晚、21MB 已出现思考退化，提前到 20MB 主动提醒开新会话；2026-11-18 外部 bug 报告：日志只增不减，过大后请求体可能被静默截断，~91MB 必坏）
       const logBytes = env.sessionLogBytes && env.sessionLogBytes.get(sid)
       if (logBytes) {
         const mb = (logBytes / 1048576).toFixed(1)
-        if (logBytes > 50 * 1024 * 1024) {
-          lines.push('· ⚠️ 当前账本 ' + mb + 'MB（>50MB 预警）：接近请求体截断风险（~91MB 必坏），建议重置会话')
+        if (logBytes > 20 * 1024 * 1024) {
+          lines.push('· ⚠️ 当前账本 ' + mb + 'MB（>20MB 预警）：会话偏长，建议开新会话或重置（过长易退化/请求体风险）')
         } else {
           lines.push('· 当前账本 ' + mb + 'MB（安全线以内）')
         }
@@ -849,6 +975,8 @@ function onStatus(env, { agent, status }) {
         env.glog({ ts: env.stamp(), event: 'compact-skipped', sessionId: sid, ratio: job.ratio, reason: 'no compaction path', after: why })
         return
       }
+      // 2026-12-03：只有整理真失败（含连续失败 3 次强制压缩）才登记待复核；常规压缩不登记
+      if (groomFailed) writeReviewCard(env, sid, job.ratio, saved)
       notifyStart(env, agent, sid, job.ratio)
       // 白名单工作区：自己动手压（试验田先跑这条路）
       if (isSelfCompactWs(env, sid)) {
