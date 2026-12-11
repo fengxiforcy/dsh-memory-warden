@@ -1,5 +1,5 @@
 /**
- * dsh-memory-keeper v3.2 —— 插件壳（稳定，很少改）
+ * dsh-memory-warden v1.0.0 —— 插件壳（稳定，很少改）
  *
  * 只有壳才被 cordis 静态加载。真正会变的逻辑都在 logic.cjs，
  * 壳按 mtime 清 require 缓存再重新 require：改完 logic.cjs，下一条 agent 事件就用新代码，
@@ -21,7 +21,7 @@ import { createRequire } from 'node:module'
 // CommonJS 同步加载：改完 logic.cjs 立刻生效，不存在「异步 import 还没回来」的抢跑
 const require = createRequire(import.meta.url)
 
-export const name = 'dsh-memory-keeper'
+export const name = 'dsh-memory-warden'
 export const inject = ['tokenMeter']
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
